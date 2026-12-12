@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Crop View
+GenericName=Image Viewer
+Comment=Minimal image viewer with crop, rotate, flip and delete
+Exec=/home/eallen/.local/bin/cropview %f
+Icon=cropview
+Terminal=false
+Categories=Graphics;Viewer;
+StartupWMClass=cropview
+MimeType=image/png;image/jpeg;image/webp;image/bmp;image/tiff;image/gif;
+
