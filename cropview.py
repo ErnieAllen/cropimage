@@ -11,10 +11,10 @@ import tempfile
 
 from PIL import Image, ImageOps
 from PySide6.QtCore import Qt, QRectF, QPointF, QSize, QUrl
-from PySide6.QtGui import (QAction, QColor, QGuiApplication, QIcon, QImage,
+from PySide6.QtGui import (QAction, QColor, QPainterPath, QGuiApplication, QIcon, QImage,
                            QKeySequence, QPainter, QPalette, QPen, QPixmap)
 from PySide6.QtWidgets import (QApplication, QFileDialog, QLabel, QMainWindow,
-                               QMessageBox, QStatusBar, QToolBar, QWidget)
+                               QMessageBox, QStatusBar, QToolBar, QToolButton, QWidget)
 
 APP_NAME = "Crop View"
 EXT_FORMAT = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP",
@@ -583,6 +583,7 @@ class Canvas(QWidget):
     def resizeEvent(self, e):
         self._cache = None
         super().resizeEvent(e)
+        self.win.place_nav_buttons()
 
     def paintEvent(self, e):
         p = QPainter(self)
@@ -634,6 +635,76 @@ class Canvas(QWidget):
             p.drawText(lr, Qt.AlignCenter, label)
 
 
+class NavButton(QToolButton):
+    """Semi-transparent rounded chevron button overlaid on the image edge."""
+    W, H = 40, 76
+
+    def __init__(self, direction, parent):
+        super().__init__(parent)
+        self.direction = direction          # -1 = previous (left), +1 = next (right)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setFixedSize(self.W, self.H)
+        self.setCursor(Qt.ArrowCursor)
+        self.setToolTip("Previous image (Left)" if direction < 0 else "Next image (Right)")
+        self.setAttribute(Qt.WA_Hover, True)
+
+    # swallow mouse events even when disabled, so a press here never starts a drag-to-crop
+    def mousePressEvent(self, e):
+        if self.isEnabled():
+            super().mousePressEvent(e)
+        else:
+            e.accept()
+
+    def mouseMoveEvent(self, e):
+        if self.isEnabled():
+            super().mouseMoveEvent(e)
+        else:
+            e.accept()
+
+    def mouseReleaseEvent(self, e):
+        if self.isEnabled():
+            super().mouseReleaseEvent(e)
+        else:
+            e.accept()
+
+    def mouseDoubleClickEvent(self, e):
+        if self.isEnabled():
+            super().mouseDoubleClickEvent(e)
+        else:
+            e.accept()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        enabled = self.isEnabled()
+        hover = enabled and self.underMouse() and not self.isDown()
+        alpha = (200 if self.isDown() else 170 if hover else 125) if enabled else 55
+        path = QPainterPath()
+        path.addRoundedRect(r, 10, 10)
+        p.fillPath(path, QColor(20, 20, 20, alpha))
+        # light outline keeps the button visible on dark images
+        p.setPen(QPen(QColor(255, 255, 255, 110 if enabled else 35), 1.2))
+        p.drawPath(path)
+        cx, cy = r.center().x(), r.center().y()
+        dx, dy = 7.0, 13.0
+        chev = QPainterPath()
+        if self.direction < 0:
+            chev.moveTo(cx + dx / 2, cy - dy)
+            chev.lineTo(cx - dx / 2, cy)
+            chev.lineTo(cx + dx / 2, cy + dy)
+        else:
+            chev.moveTo(cx - dx / 2, cy - dy)
+            chev.lineTo(cx + dx / 2, cy)
+            chev.lineTo(cx - dx / 2, cy + dy)
+        pen = QPen(QColor(255, 255, 255, 235 if enabled else 70), 3.2)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(chev)
+
+
 # ------------------------------------------------------------ main window
 class Viewer(QMainWindow):
     def __init__(self, path=None):
@@ -653,6 +724,11 @@ class Viewer(QMainWindow):
         sb.addWidget(self.status_label, 1)
         self.setStatusBar(sb)
         self._build_actions()
+        self.btn_prev = NavButton(-1, self.canvas)
+        self.btn_next = NavButton(1, self.canvas)
+        self.btn_prev.clicked.connect(lambda: self.navigate(-1))
+        self.btn_next.clicked.connect(lambda: self.navigate(1))
+        self.place_nav_buttons()
         self.resize(1200, 820)
         if path:
             self.open_path(path)
@@ -770,6 +846,15 @@ class Viewer(QMainWindow):
     def refresh(self):
         self.update_status()
 
+    def place_nav_buttons(self):
+        c = self.canvas
+        m = 10
+        y = max(0, (c.height() - NavButton.H) // 2)
+        self.btn_prev.move(m, y)
+        self.btn_next.move(max(m, c.width() - NavButton.W - m), y)
+        self.btn_prev.raise_()
+        self.btn_next.raise_()
+
     def update_status(self):
         p = self.current_path()
         if not p:
@@ -794,6 +879,10 @@ class Viewer(QMainWindow):
         self.act_save.setEnabled(self.dirty)
         self.act_prev.setEnabled(self.index > 0)
         self.act_next.setEnabled(0 <= self.index < len(self.files) - 1)
+        # side arrows: grayed at the ends, with one image, with none, and while cropping
+        cropping = self.canvas.crop_mode
+        self.btn_prev.setEnabled(self.index > 0 and not cropping)
+        self.btn_next.setEnabled(0 <= self.index < len(self.files) - 1 and not cropping)
         has = self.img is not None
         for a in (self.act_crop, self.act_ccw, self.act_cw, self.act_flip, self.act_saveas):
             a.setEnabled(has)

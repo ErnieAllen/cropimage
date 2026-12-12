@@ -68,3 +68,11 @@ Revert the defaults
 Uninstall (optional)
   rm -rf ~/.local/opt/cropview ~/.local/bin/cropview ~/.local/share/applications/cropview.desktop
   update-desktop-database ~/.local/share/applications
+
+
+Side arrow buttons
+  Previous / next buttons sit on the left and right edges of the image area, vertically
+  centred. They do exactly what Left / Right do (including the unsaved-changes prompt and
+  the folder's Files sort order). They are grayed out at the first / last image, when the
+  folder has one image or none, and while crop mode is active (apply with Enter or cancel
+  with Esc first). They never take keyboard focus, and clicking them never starts a crop.
