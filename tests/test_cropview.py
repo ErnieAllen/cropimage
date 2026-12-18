@@ -379,8 +379,172 @@ def test_plain_click_and_letterbox_do_nothing(folder):
         lb = QPoint(int(ox + 100), int(oy / 2))
     assert not c.on_image(QPointF(lb))
     drag(w, lb, wp(w, 500, 500))
-    assert not c.crop_mode and c.box is None
+    # edge-start: a drag from the margin onto the image now starts a crop anchored on that edge
+    assert c.crop_mode and c.box is not None
+    assert c.box[0] == 0 or c.box[1] == 0, c.box
     # press past the threshold but released without moving further: still starts? no, needs movement
     assert not w.dirty
     w.close()
 
+
+
+# ---- edge-start cropping: drag from the margin outside the frame onto it
+def _irect(c):
+    ox, oy = c.origin()
+    s = c.scale()
+    return ox, oy, ox + c.iw * s, oy + c.ih * s
+
+
+def test_fit_leaves_margin_around_tall_and_square_frames(folder):
+    for size in ((600, 1400), (900, 900)):
+        p = os.path.join(folder, "fit_%dx%d.png" % size)
+        Image.new("RGB", size, (20, 120, 200)).save(p)
+        w = mkwin(p)
+        c = w.canvas
+        assert c.zoom is None
+        x0, y0, x1, y1 = _irect(c)
+        m = c.FIT_MARGIN
+        assert y0 >= m - 0.01 and c.height() - y1 >= m - 0.01, (size, y0, y1, c.height())
+        assert x0 >= m - 0.01 and c.width() - x1 >= m - 0.01, (size, x0, x1, c.width())
+        # 0 / F return to the same fitted view with the margin
+        key(w, Qt.Key_Plus)
+        assert c.zoom is not None
+        key(w, Qt.Key_0)
+        assert c.zoom is None
+        assert abs(_irect(c)[1] - y0) < 1e-6
+        key(w, Qt.Key_F)
+        assert c.zoom is None and abs(_irect(c)[1] - y0) < 1e-6
+        # resize keeps the margin
+        w.resize(800, 600)
+        QApplication.processEvents()
+        x0, y0, x1, y1 = _irect(c)
+        assert y0 >= m - 0.01 and c.height() - y1 >= m - 0.01, (y0, y1, c.height())
+        assert not c.can_pan()
+        w.close()
+
+
+def _outside_points(c):
+    x0, y0, x1, y1 = _irect(c)
+    cx, cy = int((x0 + x1) / 2), int((y0 + y1) / 2)
+    pts = {
+        "top": QPoint(cx, int(y0 / 2)),
+        "bottom": QPoint(cx, int((y1 + c.height()) / 2)),
+        "left": QPoint(int(x0 / 2), cy),
+        "right": QPoint(int((x1 + c.width()) / 2), cy),
+    }
+    for k, p in pts.items():
+        assert not c.on_image(QPointF(p)), (k, p)
+    return pts
+
+
+def _tall(folder, name="tall.png"):
+    p = os.path.join(folder, name)
+    Image.new("RGB", (600, 1400), (20, 120, 200)).save(p)
+    return p
+
+
+def test_drag_from_outside_frame_starts_crop_on_edge(folder):
+    for side in ("top", "bottom", "left", "right"):
+        w = mkwin(_tall(folder))
+        c = w.canvas
+        assert not c.crop_mode
+        start = _outside_points(c)[side]
+        inside = wp(w, c.iw // 2 + 120, c.ih // 2 + 100)
+        ev(w, QEvent.MouseButtonPress, start)
+        assert not c.crop_mode and c.box is None
+        # move part-way but still outside: nothing yet
+        if side == "top":
+            mid = QPoint(start.x(), start.y() + 2)
+        elif side == "bottom":
+            mid = QPoint(start.x(), start.y() - 2)
+        elif side == "left":
+            mid = QPoint(start.x() + 2, start.y())
+        else:
+            mid = QPoint(start.x() - 2, start.y())
+        ev(w, QEvent.MouseMove, mid)
+        assert not c.crop_mode and c.box is None, side
+        ev(w, QEvent.MouseMove, inside)
+        assert c.crop_mode and c.box is not None, side
+        ev(w, QEvent.MouseButtonRelease, inside)
+        b = c.box
+        if side == "top":
+            assert b[1] == 0, b
+        elif side == "bottom":
+            assert b[3] == c.ih, b
+        elif side == "left":
+            assert b[0] == 0, b
+        else:
+            assert b[2] == c.iw, b
+        assert b[2] > b[0] and b[3] > b[1]
+        w.close()
+
+
+def test_click_or_drag_wholly_outside_frame_does_nothing(folder):
+    w = mkwin(_tall(folder))
+    c = w.canvas
+    pts = _outside_points(c)
+    # plain click outside
+    ev(w, QEvent.MouseButtonPress, pts["top"])
+    ev(w, QEvent.MouseButtonRelease, pts["top"])
+    assert not c.crop_mode and c.box is None
+    # drag wholly outside: top margin across to the left margin, never entering
+    ev(w, QEvent.MouseButtonPress, pts["top"])
+    ev(w, QEvent.MouseMove, QPoint(pts["top"].x() - 30, pts["top"].y()))
+    x0, y0, x1, y1 = _irect(c)
+    ev(w, QEvent.MouseMove, QPoint(int(x0 / 2), int(y0 / 2)))
+    ev(w, QEvent.MouseButtonRelease, QPoint(int(x0 / 2), int(y0 / 2)))
+    assert not c.crop_mode and c.box is None
+    # after that, a later drag from outside onto the frame still works
+    drag(w, pts["bottom"], wp(w, c.iw // 2 + 120, c.ih // 2 + 100))
+    assert c.crop_mode and c.box is not None and c.box[3] == c.ih, c.box
+    w.close()
+
+
+def test_crop_mode_new_box_from_outside_waits_for_frame(folder):
+    w = mkwin(_tall(folder))
+    c = w.canvas
+    key(w, Qt.Key_C)
+    assert c.crop_mode
+    pts = _outside_points(c)
+    x0, y0, x1, y1 = _irect(c)
+    ev(w, QEvent.MouseButtonPress, pts["top"])
+    assert c.box is None
+    # drag sideways while still above the frame (would be a zero-height strip) -> no box
+    ev(w, QEvent.MouseMove, QPoint(pts["top"].x() + 60, pts["top"].y()))
+    assert c.box is None
+    # drag to the left margin without entering the frame -> still no box
+    ev(w, QEvent.MouseMove, QPoint(int(x0 / 2), int(y0 + 50)))
+    assert c.box is None
+    ev(w, QEvent.MouseMove, wp(w, c.iw // 2 + 120, c.ih // 3))
+    assert c.box is not None and c.box[1] == 0, c.box
+    ev(w, QEvent.MouseButtonRelease, wp(w, c.iw // 2 + 120, c.ih // 3))
+    assert c.box[1] == 0
+    # right edge
+    ev(w, QEvent.MouseButtonPress, pts["right"])
+    assert c.box is None
+    ev(w, QEvent.MouseMove, wp(w, c.iw // 3, c.ih // 2 + 150))
+    assert c.box is not None and c.box[2] == c.iw, c.box
+    ev(w, QEvent.MouseButtonRelease, wp(w, c.iw // 3, c.ih // 2 + 150))
+    # release outside without entering: no box
+    ev(w, QEvent.MouseButtonPress, pts["left"])
+    ev(w, QEvent.MouseMove, QPoint(pts["left"].x(), pts["left"].y() + 40))
+    ev(w, QEvent.MouseButtonRelease, QPoint(pts["left"].x(), pts["left"].y() + 40))
+    assert c.box is None and c.crop_mode
+    w.close()
+
+
+def test_shift_drag_from_above_frame_square(folder):
+    w = mkwin(_tall(folder))
+    c = w.canvas
+    start = _outside_points(c)["top"]
+    inside = wp(w, c.iw // 2 + 150, 300)
+    drag(w, start, inside, shift=True)
+    assert c.crop_mode and c.box is not None
+    b = c.box
+    assert b[1] == 0 and b[2] - b[0] == b[3] - b[1] and b[2] - b[0] > 10, b
+    key(w, Qt.Key_Escape)
+    key(w, Qt.Key_C)
+    drag(w, _outside_points(c)["bottom"], wp(w, c.iw // 2, c.ih - 300), shift=True)
+    b = c.box
+    assert b is not None and b[3] == c.ih and b[2] - b[0] == b[3] - b[1], b
+    w.close()
