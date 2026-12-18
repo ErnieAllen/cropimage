@@ -11,10 +11,10 @@ import tempfile
 
 from PIL import Image, ImageOps
 from PySide6.QtCore import Qt, QRectF, QPointF, QSize, QUrl
-from PySide6.QtGui import (QAction, QColor, QGuiApplication, QIcon, QImage,
+from PySide6.QtGui import (QAction, QColor, QPainterPath, QGuiApplication, QIcon, QImage,
                            QKeySequence, QPainter, QPalette, QPen, QPixmap)
 from PySide6.QtWidgets import (QApplication, QFileDialog, QLabel, QMainWindow,
-                               QMessageBox, QStatusBar, QToolBar, QWidget)
+                               QMessageBox, QStatusBar, QToolBar, QToolButton, QWidget)
 
 APP_NAME = "Crop View"
 EXT_FORMAT = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP",
@@ -355,6 +355,7 @@ def pil_to_qimage(im):
 class Canvas(QWidget):
     HIT = 8
     DRAG_START = 4   # px of movement before a drag outside crop mode starts crop mode
+    FIT_MARGIN = 16  # px of dark margin left around the frame when fitted, so a crop can start outside it
 
     def __init__(self, win):
         super().__init__()
@@ -366,8 +367,14 @@ class Canvas(QWidget):
         self.box = None          # [x0, y0, x1, y1] in original image pixels
         self.drag = None
         self.last_pos = None
-        self.pending = None      # press outside crop mode: (widget pos, image anchor)
+        # press outside crop mode: (widget pos, image anchor, started outside the frame)
+        self.pending = None
         self._cache = None
+        # zoom: None = fit to window; otherwise absolute scale (widget px per image px)
+        self.zoom = None
+        self.pan = [0.0, 0.0]    # top-left of the image in widget coordinates when zoomed
+        self.pan_drag = None     # (last widget pos) while panning with middle button / Space+drag
+        self.space_down = False
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMinimumSize(240, 160)
@@ -389,14 +396,95 @@ class Canvas(QWidget):
         self.update_cursor(None)
         self.update()
 
+    def fit_margin(self):
+        # never let the margin eat the whole viewport (tiny windows)
+        return max(0.0, min(float(self.FIT_MARGIN), (min(self.width(), self.height()) - 8) / 2.0))
+
+    def fit_scale(self):
+        if not self.iw:
+            return 1.0
+        m = self.fit_margin()
+        return min(1.0, (self.width() - 2 * m) / self.iw, (self.height() - 2 * m) / self.ih)
+
     def scale(self):
         if not self.iw:
             return 1.0
-        return min(1.0, self.width() / self.iw, self.height() / self.ih)
+        if self.zoom is None:
+            return self.fit_scale()
+        return self.zoom
 
     def origin(self):
         s = self.scale()
-        return (self.width() - self.iw * s) / 2.0, (self.height() - self.ih * s) / 2.0
+        if self.zoom is None:
+            return (self.width() - self.iw * s) / 2.0, (self.height() - self.ih * s) / 2.0
+        self.clamp_pan()
+        return self.pan[0], self.pan[1]
+
+    def clamp_pan(self):
+        s = self.zoom if self.zoom is not None else self.fit_scale()
+        for i, (view, size) in enumerate(((self.width(), self.iw), (self.height(), self.ih))):
+            total = size * s
+            if total <= view:
+                # smaller than the view: keep it fully inside, but don't force centring
+                # (so the point under the cursor stays put while zooming)
+                self.pan[i] = max(0.0, min(view - total, self.pan[i]))
+            else:
+                self.pan[i] = max(view - total, min(0.0, self.pan[i]))
+
+    def min_zoom(self):
+        return min(self.fit_scale(), 0.10)
+
+    MAX_ZOOM = 32.0
+
+    def reset_zoom(self):
+        self.zoom = None
+        self.pan = [0.0, 0.0]
+        self._cache = None
+        self.update()
+        self.win.update_status()
+
+    def zoom_by(self, factor, anchor=None):
+        """Multiply the zoom by factor, keeping the image point under anchor fixed."""
+        if not self.iw or factor <= 0:
+            return
+        if anchor is None:
+            anchor = QPointF(self.width() / 2.0, self.height() / 2.0)
+        s0 = self.scale()
+        ox, oy = self.origin()
+        ix = (anchor.x() - ox) / s0
+        iy = (anchor.y() - oy) / s0
+        s1 = max(self.min_zoom(), min(self.MAX_ZOOM, s0 * factor))
+        fit = self.fit_scale()
+        if abs(s1 - s0) < 1e-9:
+            return
+        # zooming out from above fit snaps to fit-to-window when it reaches fit;
+        # zooming out again from fit goes below fit (down to min_zoom)
+        if factor < 1 and s0 > fit + 1e-9 and s1 <= fit + 1e-9:
+            self.reset_zoom()
+            return
+        self.zoom = s1
+        self.pan = [anchor.x() - ix * s1, anchor.y() - iy * s1]
+        self.clamp_pan()
+        self._cache = None
+        self.update()
+        self.win.update_status()
+
+    def zoom_percent(self):
+        return int(round(self.scale() * 100))
+
+    def pan_by(self, dx, dy):
+        if self.zoom is None:
+            return
+        self.pan[0] += dx
+        self.pan[1] += dy
+        self.clamp_pan()
+        self.update()
+
+    def can_pan(self):
+        if self.zoom is None:
+            return False
+        s = self.zoom
+        return self.iw * s > self.width() + 0.5 or self.ih * s > self.height() + 0.5
 
     def to_img(self, p):
         s = self.scale()
@@ -479,8 +567,9 @@ class Canvas(QWidget):
             return
         if not self.crop_mode:
             # remember the press; crop mode starts only if the mouse is dragged
-            if self.on_image(p):
-                self.pending = (QPointF(p), self.to_img(p))
+            # (a press outside the frame anchors the crop on the nearest edge and waits
+            # until the drag actually enters the frame)
+            self.pending = (QPointF(p), self.to_img(p), not self.on_image(p))
             return
         pt = self.to_img(p)
         h = self.hit(p)
@@ -490,7 +579,7 @@ class Canvas(QWidget):
         elif h:
             self.drag = {"mode": "resize", "h": h, "box0": list(self.box)}
         else:
-            self.drag = {"mode": "new", "anchor": pt, "h": None}
+            self.drag = {"mode": "new", "anchor": pt, "h": None, "outside": not self.on_image(p)}
             self.box = None
         self.update_cursor(p)
         self.update()
@@ -498,9 +587,11 @@ class Canvas(QWidget):
     def move(self, p, shift=False):
         self.last_pos = p
         if self.pending is not None:
-            p0, anchor = self.pending
+            p0, anchor, outside = self.pending
             if max(abs(p.x() - p0.x()), abs(p.y() - p0.y())) < self.DRAG_START:
                 return
+            if outside and not self.on_image(p):
+                return           # started outside the frame: wait until the drag enters it
             self.pending = None
             self.crop_mode = True
             self.box = None
@@ -512,7 +603,14 @@ class Canvas(QWidget):
             return
         pt = self.to_img(p)
         if d["mode"] == "new":
-            self.box = self.rect_from(d["anchor"], pt, shift)
+            if d.get("outside"):
+                if not self.on_image(p):
+                    self.box = None      # still outside the frame: no rectangle yet
+                else:
+                    d["outside"] = False
+                    self.box = self.rect_from(d["anchor"], pt, shift)
+            else:
+                self.box = self.rect_from(d["anchor"], pt, shift)
         elif d["mode"] == "move":
             b0 = d["box0"]
             w, h = b0[2] - b0[0], b0[3] - b0[1]
@@ -556,24 +654,59 @@ class Canvas(QWidget):
         self.setCursor(HANDLE_CURSORS.get(h, Qt.CrossCursor))
 
     def mousePressEvent(self, e):
+        if e.button() == Qt.MiddleButton or (e.button() == Qt.LeftButton and self.space_down):
+            self.setFocus()
+            if self.can_pan():
+                self.pan_drag = QPointF(e.position())
+                self.setCursor(Qt.ClosedHandCursor)
+            return
         if e.button() == Qt.LeftButton:
             self.setFocus()
             self.press(e.position(), bool(e.modifiers() & Qt.ShiftModifier))
 
     def mouseMoveEvent(self, e):
+        if self.pan_drag is not None:
+            d = e.position() - self.pan_drag
+            self.pan_drag = QPointF(e.position())
+            self.pan_by(d.x(), d.y())
+            return
         self.move(e.position(), bool(e.modifiers() & Qt.ShiftModifier))
 
     def mouseReleaseEvent(self, e):
+        if self.pan_drag is not None and e.button() in (Qt.MiddleButton, Qt.LeftButton):
+            self.pan_drag = None
+            self.update_cursor(e.position())
+            return
         if e.button() == Qt.LeftButton:
             self.release()
 
+    def wheelEvent(self, e):
+        dy = e.angleDelta().y()
+        if dy == 0:
+            dy = e.pixelDelta().y()
+        if dy == 0 or not self.iw:
+            e.ignore()
+            return
+        self.zoom_by(1.15 ** (dy / 120.0), e.position())
+        e.accept()
+
     def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Space and not e.isAutoRepeat():
+            self.space_down = True
+            if self.can_pan():
+                self.setCursor(Qt.OpenHandCursor)
+            return
         if e.key() == Qt.Key_Shift and self.drag and self.last_pos is not None:
             self.move(self.last_pos, True)
         else:
             super().keyPressEvent(e)
 
     def keyReleaseEvent(self, e):
+        if e.key() == Qt.Key_Space and not e.isAutoRepeat():
+            self.space_down = False
+            if self.pan_drag is None:
+                self.update_cursor(None)
+            return
         if e.key() == Qt.Key_Shift and self.drag and self.last_pos is not None:
             self.move(self.last_pos, False)
         else:
@@ -582,7 +715,10 @@ class Canvas(QWidget):
     # ---- painting
     def resizeEvent(self, e):
         self._cache = None
+        if self.zoom is not None:
+            self.clamp_pan()
         super().resizeEvent(e)
+        self.win.place_nav_buttons()
 
     def paintEvent(self, e):
         p = QPainter(self)
@@ -598,6 +734,16 @@ class Canvas(QWidget):
             if self._cache is None or self._cache.size() != QSize(tw, th):
                 self._cache = QPixmap.fromImage(self.qimage.scaled(tw, th, Qt.IgnoreAspectRatio, Qt.SmoothTransformation))
             p.drawPixmap(round(ox), round(oy), self._cache)
+        elif s > 1.0:
+            # zoomed in: draw only the visible part, pixel-sharp above 200%
+            p.save()
+            p.setClipRect(self.rect())
+            vis = QRectF((0 - ox) / s, (0 - oy) / s, self.width() / s, self.height() / s)
+            src = vis.adjusted(-1, -1, 1, 1).intersected(QRectF(0, 0, self.iw, self.ih))
+            p.setRenderHint(QPainter.SmoothPixmapTransform, s < 2.0)
+            target = QRectF(ox + src.left() * s, oy + src.top() * s, src.width() * s, src.height() * s)
+            p.drawImage(target, self.qimage, src)
+            p.restore()
         else:
             p.drawImage(round(ox), round(oy), self.qimage)
         if self.crop_mode and self.box:
@@ -634,6 +780,76 @@ class Canvas(QWidget):
             p.drawText(lr, Qt.AlignCenter, label)
 
 
+class NavButton(QToolButton):
+    """Semi-transparent rounded chevron button overlaid on the image edge."""
+    W, H = 40, 76
+
+    def __init__(self, direction, parent):
+        super().__init__(parent)
+        self.direction = direction          # -1 = previous (left), +1 = next (right)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setFixedSize(self.W, self.H)
+        self.setCursor(Qt.ArrowCursor)
+        self.setToolTip("Previous image (Left)" if direction < 0 else "Next image (Right)")
+        self.setAttribute(Qt.WA_Hover, True)
+
+    # swallow mouse events even when disabled, so a press here never starts a drag-to-crop
+    def mousePressEvent(self, e):
+        if self.isEnabled():
+            super().mousePressEvent(e)
+        else:
+            e.accept()
+
+    def mouseMoveEvent(self, e):
+        if self.isEnabled():
+            super().mouseMoveEvent(e)
+        else:
+            e.accept()
+
+    def mouseReleaseEvent(self, e):
+        if self.isEnabled():
+            super().mouseReleaseEvent(e)
+        else:
+            e.accept()
+
+    def mouseDoubleClickEvent(self, e):
+        if self.isEnabled():
+            super().mouseDoubleClickEvent(e)
+        else:
+            e.accept()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        enabled = self.isEnabled()
+        hover = enabled and self.underMouse() and not self.isDown()
+        alpha = (200 if self.isDown() else 170 if hover else 125) if enabled else 55
+        path = QPainterPath()
+        path.addRoundedRect(r, 10, 10)
+        p.fillPath(path, QColor(20, 20, 20, alpha))
+        # light outline keeps the button visible on dark images
+        p.setPen(QPen(QColor(255, 255, 255, 110 if enabled else 35), 1.2))
+        p.drawPath(path)
+        cx, cy = r.center().x(), r.center().y()
+        dx, dy = 7.0, 13.0
+        chev = QPainterPath()
+        if self.direction < 0:
+            chev.moveTo(cx + dx / 2, cy - dy)
+            chev.lineTo(cx - dx / 2, cy)
+            chev.lineTo(cx + dx / 2, cy + dy)
+        else:
+            chev.moveTo(cx - dx / 2, cy - dy)
+            chev.lineTo(cx + dx / 2, cy)
+            chev.lineTo(cx - dx / 2, cy + dy)
+        pen = QPen(QColor(255, 255, 255, 235 if enabled else 70), 3.2)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(chev)
+
+
 # ------------------------------------------------------------ main window
 class Viewer(QMainWindow):
     def __init__(self, path=None):
@@ -653,6 +869,11 @@ class Viewer(QMainWindow):
         sb.addWidget(self.status_label, 1)
         self.setStatusBar(sb)
         self._build_actions()
+        self.btn_prev = NavButton(-1, self.canvas)
+        self.btn_next = NavButton(1, self.canvas)
+        self.btn_prev.clicked.connect(lambda: self.navigate(-1))
+        self.btn_next.clicked.connect(lambda: self.navigate(1))
+        self.place_nav_buttons()
         self.resize(1200, 820)
         if path:
             self.open_path(path)
@@ -708,6 +929,11 @@ class Viewer(QMainWindow):
         self.act_cancel = self._act("Cancel crop", [Qt.Key_Escape], self.cancel_crop)
         self.act_open = self._act("Open", [QKeySequence.Open], self.open_dialog)
         self.act_quit = self._act("Close", [QKeySequence.Quit, QKeySequence.Close], self.close)
+        self.act_fit = self._act("Fit", [Qt.Key_0, Qt.Key_F], self.canvas.reset_zoom)
+        self.act_zin = self._act("Zoom in", [Qt.Key_Plus, Qt.Key_Equal, Qt.CTRL | Qt.Key_Plus], lambda: self.canvas.zoom_by(1.15))
+        self.act_zout = self._act("Zoom out", [Qt.Key_Minus, Qt.CTRL | Qt.Key_Minus], lambda: self.canvas.zoom_by(1 / 1.15))
+        for a in (self.act_fit, self.act_zin, self.act_zout):
+            self.addAction(a)
         self.act_home = self._act("First", [Qt.Key_Home], lambda: self.goto(0))
         self.act_end = self._act("Last", [Qt.Key_End], lambda: self.goto(len(self.files) - 1))
         for a in (self.act_apply, self.act_cancel, self.act_open, self.act_quit, self.act_home, self.act_end):
@@ -770,6 +996,15 @@ class Viewer(QMainWindow):
     def refresh(self):
         self.update_status()
 
+    def place_nav_buttons(self):
+        c = self.canvas
+        m = 10
+        y = max(0, (c.height() - NavButton.H) // 2)
+        self.btn_prev.move(m, y)
+        self.btn_next.move(max(m, c.width() - NavButton.W - m), y)
+        self.btn_prev.raise_()
+        self.btn_next.raise_()
+
     def update_status(self):
         p = self.current_path()
         if not p:
@@ -786,6 +1021,8 @@ class Viewer(QMainWindow):
                     text += "   \u2502   crop %d \u00d7 %d at (%d, %d)" % (c.box[2] - c.box[0], c.box[3] - c.box[1], c.box[0], c.box[1])
                 else:
                     text += "   \u2502   crop: drag a box (Shift = square, Enter = apply, Esc = cancel)"
+            if self.img is not None and c.zoom is not None:
+                text += "   \u2502   zoom %d%%" % c.zoom_percent()
             if self.dirty:
                 text += '   \u2502   <span style="color:#ffb454">\u25cf modified</span>'
             self.status_label.setText(text)
@@ -794,6 +1031,10 @@ class Viewer(QMainWindow):
         self.act_save.setEnabled(self.dirty)
         self.act_prev.setEnabled(self.index > 0)
         self.act_next.setEnabled(0 <= self.index < len(self.files) - 1)
+        # side arrows: grayed at the ends, with one image, with none, and while cropping
+        cropping = self.canvas.crop_mode
+        self.btn_prev.setEnabled(self.index > 0 and not cropping)
+        self.btn_next.setEnabled(0 <= self.index < len(self.files) - 1 and not cropping)
         has = self.img is not None
         for a in (self.act_crop, self.act_ccw, self.act_cw, self.act_flip, self.act_saveas):
             a.setEnabled(has)
@@ -820,6 +1061,8 @@ class Viewer(QMainWindow):
             except Exception as e:
                 self.img = None
                 self.canvas.set_image(None, "Can't open %s\n%s" % (os.path.basename(p), e))
+        self.canvas.zoom = None
+        self.canvas.pan = [0.0, 0.0]
         self.canvas.set_crop_mode(self.canvas.crop_mode and self.img is not None)
         self.update_status()
 

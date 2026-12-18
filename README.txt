@@ -68,3 +68,25 @@ Revert the defaults
 Uninstall (optional)
   rm -rf ~/.local/opt/cropview ~/.local/bin/cropview ~/.local/share/applications/cropview.desktop
   update-desktop-database ~/.local/share/applications
+
+
+Side arrow buttons
+  Previous / next buttons sit on the left and right edges of the image area, vertically
+  centred. They do exactly what Left / Right do (including the unsaved-changes prompt and
+  the folder's Files sort order). They are grayed out at the first / last image, when the
+  folder has one image or none, and while crop mode is active (apply with Enter or cancel
+  with Esc first). They never take keyboard focus, and clicking them never starts a crop.
+
+Zoom
+  Mouse wheel up       zoom in, anchored on the pointer (the image point under the mouse stays there)
+  Mouse wheel down     zoom out (about 1.15x per notch; touchpad scrolling is proportional)
+                       Zooming out from above fit snaps back to fit-to-window; wheeling out again
+                       from fit goes below fit, down to 10%. Maximum is 3200%.
+  + / =                zoom in (around the centre)
+  -                    zoom out (around the centre)
+  0 or F               reset to fit-to-window
+  Middle-drag          pan when zoomed in past the window
+  Space + left-drag    pan when zoomed in past the window
+  A plain left-drag still starts a crop, as before. The zoom level is shown in the status bar
+  while it is not fit. Zoom resets to fit when you move to another image. Cropping works at any
+  zoom level and maps to the true image pixels.
