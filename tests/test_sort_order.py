@@ -1,4 +1,4 @@
-import os, shutil, sys, glob, subprocess, time
+import os, tempfile, shutil, sys, subprocess, time
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) + "/..")
 import pytest
@@ -8,8 +8,29 @@ from PySide6.QtWidgets import QApplication
 from PySide6.QtTest import QTest
 import cropview as cv
 
-SRC = "/media/eallen/writable/data/best"
-BASE = "/media/eallen/writable/data/_cropview_test/sorttests"
+def _test_base(name=""):
+    """Folder for generated test files: CROPIMAGE_TEST_DIR if set, otherwise the standard
+    system temp dir (tempfile.gettempdir(), i.e. $TMPDIR or /tmp)."""
+    root = os.environ.get("CROPIMAGE_TEST_DIR") or os.path.join(tempfile.gettempdir(), "_cropimage_test")
+    return os.path.join(root, name) if name else root
+
+
+def _sample_png(path, size):
+    """Write a synthetic sample image (no personal files needed)."""
+    w, h = size
+    im = Image.new("RGB", size)
+    px = im.load()
+    for y in range(0, h, 4):
+        for x in range(0, w, 4):
+            c = ((x * 255) // w, (y * 255) // h, 128)
+            for yy in range(y, min(y + 4, h)):
+                for xx in range(x, min(x + 4, w)):
+                    px[xx, yy] = c
+    im.save(path)
+    return path
+
+
+BASE = _test_base('sorttests')
 _N = [0]
 
 
@@ -28,7 +49,6 @@ def folder(qapp):
     _N[0] += 1
     d = os.path.join(BASE, "run_%d_%d" % (os.getpid(), _N[0]))
     os.makedirs(d)
-    src = glob.glob(SRC + "/Rogue_One_001_*.png")[0]
     # name: b2.png, c10.jpg, d_small.png, e.webp ... mtime: reversed creation order
     specs = [("e.webp", "WEBP", (40, 40)), ("c10.jpg", "JPEG", (300, 300)),
              ("b2.png", "PNG", (200, 200)), ("d_small.png", "PNG", (8, 8)),
@@ -88,8 +108,7 @@ def test_real_gio_list_view_used_when_icon_absent(folder):
     assert (mode, rev, src) == ("mtime", True, "nautilus-list-view-sort-column")
 
 
-def test_metadata_on_writable_drive_readable(folder):
-    assert folder.startswith("/media/eallen/writable/")
+def test_folder_metadata_readable(folder):
     gio_set(folder, "nautilus-icon-view-sort-by", "size")
     out = subprocess.run(["gio", "info", "-a", "metadata::*", folder], capture_output=True, text=True).stdout
     assert "nautilus-icon-view-sort-by: size" in out

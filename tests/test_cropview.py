@@ -1,4 +1,4 @@
-import os, shutil, sys, glob
+import os, tempfile, shutil, sys
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) + "/..")
 import pytest
@@ -9,9 +9,30 @@ from PySide6.QtWidgets import QApplication
 from PySide6.QtTest import QTest
 import cropview as cv
 
+def _test_base(name=""):
+    """Folder for generated test files: CROPIMAGE_TEST_DIR if set, otherwise the standard
+    system temp dir (tempfile.gettempdir(), i.e. $TMPDIR or /tmp)."""
+    root = os.environ.get("CROPIMAGE_TEST_DIR") or os.path.join(tempfile.gettempdir(), "_cropimage_test")
+    return os.path.join(root, name) if name else root
+
+
+def _sample_png(path, size):
+    """Write a synthetic sample image (no personal files needed)."""
+    w, h = size
+    im = Image.new("RGB", size)
+    px = im.load()
+    for y in range(0, h, 4):
+        for x in range(0, w, 4):
+            c = ((x * 255) // w, (y * 255) // h, 128)
+            for yy in range(y, min(y + 4, h)):
+                for xx in range(x, min(x + 4, w)):
+                    px[xx, yy] = c
+    im.save(path)
+    return path
+
+
+BASE = _test_base()
 _N = 0
-SRC = "/media/eallen/writable/data/best"
-BASE = "/media/eallen/writable/data/_cropview_test"
 
 
 @pytest.fixture(scope="session")
@@ -25,10 +46,8 @@ def folder(tmp_path_factory, qapp):
     _N += 1
     d = os.path.join(BASE, "run_%d" % os.getpid(), "t%d" % _N)
     os.makedirs(d, exist_ok=True)
-    pngs = [SRC + "/Rogue_One_00%d" % i for i in (1, 2, 3)]
-    pngs = [glob.glob(p + "_*.png")[0] for p in pngs]
-    for i, p in enumerate(pngs):
-        shutil.copy(p, os.path.join(d, "img%d.png" % (10 if i == 2 else i + 1)))  # img1, img2, img10 -> natural sort
+    for i, size in enumerate([(1280, 1280), (2560, 1440), (2560, 1440)]):
+        _sample_png(os.path.join(d, "img%d.png" % (10 if i == 2 else i + 1)), size)  # img1, img2, img10 -> natural sort
     Image.new("RGB", (640, 480), (200, 30, 30)).save(os.path.join(d, "Photo.JPG"), quality=90)
     open(os.path.join(d, "notes.txt"), "w").write("x")
     return d
