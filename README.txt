@@ -48,8 +48,8 @@ Saving: original format is kept; JPEG quality 95 (4:4:4); WebP quality 95; EXIF 
 are kept where the format allows (EXIF orientation is reset to 1 because pixels are rotated).
 GIF: first frame only.
 
-Delete -> Trash: uses "gio trash". The /media/eallen/writable drive is root-owned so gio can't
-make a trash folder there; in that case the file goes to ~/.local/share/Trash (Files > Trash >
+Delete -> Trash: uses "gio trash". On drives where gio can't make a trash folder (for
+example a removable drive owned by root), the file goes to ~/.local/share/Trash (Files > Trash >
 Restore puts it back in its original folder).
 
 Make Crop View the default for images
